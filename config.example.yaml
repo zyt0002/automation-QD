@@ -1,0 +1,45 @@
+# Example configuration file.
+# Copy this file to `config.yaml` and fill in your local device & profile settings.
+
+phone:
+  # Leave empty for automatic discovery (USB -> saved Wi-Fi -> LAN scan)
+  serial: ""
+  # Last known device LAN IP (auto-updated by `main.py wifi` or LAN scan)
+  wifi_ip: ""
+  # Wireless ADB TCP port (customizable, default 5555)
+  wifi_port: 5555
+  # Scan local /24 subnet on `wifi_port` when saved `wifi_ip` is unreachable
+  auto_scan_lan: true
+  # Optional device model substring to match during LAN discovery
+  expected_model: ""
+  # Wake screen before running
+  wake_screen: true
+  # Cooldown seconds between user profile switches
+  switch_cooldown_seconds: 3
+
+accounts:
+  - name: "Profile 1 (Primary)"
+    user_id: 0
+    enabled: true
+    # Optional profile display name substring for sanity verification
+    expected_nickname: ""
+  - name: "Profile 2 (Clone)"
+    # Use "auto_clone" to automatically detect the system dual-app user space
+    user_id: "auto_clone"
+    enabled: true
+    expected_nickname: ""
+
+tasks:
+  daily_checkin: true
+  incentive_ads: true
+  three_ads_task: true
+  one_ad_task: false
+
+ad_settings:
+  jump_app_wait_seconds: 19
+  direct_ad_max_wait_seconds: 48
+  max_ads_per_section: 12
+
+captcha:
+  notify_sound: true
+  wait_timeout_seconds: 300

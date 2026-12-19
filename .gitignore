@@ -1,0 +1,21 @@
+# Virtual environment & Python cache
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Personal configuration (contains account nicknames, device IP/model)
+config.yaml
+
+# Runtime logs, UI dumps, screenshots & reports
+logs/
+reports/
+*.log
+*.png
+*.xml
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
