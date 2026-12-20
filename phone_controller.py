@@ -83,25 +83,96 @@ class PhoneController:
                 return target
         return None
 
-    def _get_local_lan_prefixes(self) -> list[str]:
-        """获取本机所在的局域网 /24 网段前缀（例如 192.168.1）。"""
-        prefixes: list[str] = []
-        # 优先使用默认出网网卡的局域网 IP
+    def _get_arp_neighbor_ips(self) -> list[str]:
+        """读取 Windows ARP 缓存中的活跃局域网设备 IP（连在电脑热点上的手机会直接出现在这里，探测极快）。"""
+        ips: list[str] = []
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.connect(("223.5.5.5", 80))
-            local_ip = s.getsockname()[0]
-            s.close()
-            if local_ip and not local_ip.startswith("127."):
-                prefixes.append(".".join(local_ip.split(".")[:3]))
+            proc = subprocess.run(
+                ["arp", "-a"],
+                capture_output=True,
+                text=True,
+                encoding="gbk",
+                errors="replace",
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            for line in proc.stdout.splitlines():
+                m = re.search(r"(\d+\.\d+\.\d+\.\d+)\s+([0-9a-fA-F-]{17})\s+", line)
+                if not m:
+                    continue
+                ip = m.group(1)
+                # 排除广播、组播与回环
+                last_octet = int(ip.split(".")[-1])
+                if ip.startswith(("127.", "224.", "239.", "255.")) or last_octet in (0, 255):
+                    continue
+                if ip not in ips:
+                    ips.append(ip)
+        except Exception:
+            pass
+        # 优先把 Windows 移动热点网段 (192.168.137.x) 排到最前面
+        ips.sort(key=lambda x: (0 if x.startswith("192.168.137.") else 1, x))
+        return ips
+
+    def _get_local_lan_prefixes(self) -> list[str]:
+        """获取本机所有私有局域网网卡的 /24 网段（自动覆盖主网卡、Windows 移动热点 192.168.137.x 等）。"""
+        prefixes: list[str] = []
+
+        def add_ip(ip: str) -> None:
+            if not ip or ip.count(".") != 3:
+                return
+            if ip.startswith(("127.", "169.254.")):
+                return
+            # 仅收录常见私有网段，避免误扫公网
+            first, second = int(ip.split(".")[0]), int(ip.split(".")[1])
+            is_private = (
+                first == 10
+                or (first == 192 and second == 168)
+                or (first == 172 and 16 <= second <= 31)
+            )
+            if not is_private:
+                return
+            prefix = ".".join(ip.split(".")[:3])
+            if prefix not in prefixes:
+                prefixes.append(prefix)
+
+        # 1. 遍历本机所有网卡 IPv4（能直接抓到 Windows 热点 192.168.137.1、以太网、Wi-Fi 等）
+        try:
+            host_ips = socket.gethostbyname_ex(socket.gethostname())[2]
+            for ip in host_ips:
+                add_ip(ip)
         except OSError:
             pass
 
-        # 若上次记录过 wifi_ip，也把它的网段加进来
-        if self.wifi_ip and self.wifi_ip.count(".") == 3:
-            p = ".".join(self.wifi_ip.split(".")[:3])
-            if p not in prefixes:
-                prefixes.append(p)
+        # 2. 补充 ipconfig 中的所有 IPv4（防止 gethostbyname_ex 漏掉虚拟热点网卡）
+        try:
+            proc = subprocess.run(
+                ["ipconfig"],
+                capture_output=True,
+                text=True,
+                encoding="gbk",
+                errors="replace",
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            for ip in re.findall(r":\s*(\d+\.\d+\.\d+\.\d+)", proc.stdout):
+                add_ip(ip)
+        except Exception:
+            pass
+
+        # 3. 补充默认出网网卡和上次记录的 wifi_ip 网段
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("223.5.5.5", 80))
+            add_ip(s.getsockname()[0])
+            s.close()
+        except OSError:
+            pass
+
+        if self.wifi_ip:
+            add_ip(self.wifi_ip)
+
+        # 优先扫描 Windows 移动热点网段 192.168.137
+        prefixes.sort(key=lambda p: (0 if p == "192.168.137" else 1, p))
         return prefixes
 
     @staticmethod
@@ -144,7 +215,29 @@ class PhoneController:
             logger.debug("回写 wifi_ip 失败: %s", exc)
 
     def scan_lan_for_device(self) -> str | None:
-        """并发扫描局域网内开放了 wifi_port 的安卓真机（通常 < 1 秒完成）。"""
+        """先极速探测 ARP 活跃邻居（热点设备秒出），再并发扫描所有本地私有网段。"""
+        # 阶段 1：优先探测 ARP 表里的活跃设备（电脑开热点时手机一定在里面，耗时 < 0.3s）
+        arp_ips = self._get_arp_neighbor_ips()
+        if arp_ips:
+            logger.info("优先探测 %d 个局域网/热点活跃设备端口 %d ...", len(arp_ips), self.wifi_port)
+            hit_ips: list[str] = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+                for res in ex.map(lambda ip: self._probe_tcp(ip, self.wifi_port), arp_ips):
+                    if res:
+                        hit_ips.append(res)
+            for ip in hit_ips:
+                serial = self._try_connect_wifi(ip, self.wifi_port)
+                if not serial:
+                    continue
+                model = self.get_device_model(serial)
+                if self.expected_model and self.expected_model.lower() not in model.lower():
+                    logger.info("忽略非目标设备 %s (%s)", serial, model)
+                    continue
+                logger.info("极速找回目标真机: %s (%s)", serial, model)
+                self._persist_wifi_ip(ip)
+                return serial
+
+        # 阶段 2：兜底并发扫描所有本机私有局域网 /24 网段（含 192.168.137 移动热点）
         prefixes = self._get_local_lan_prefixes()
         if not prefixes:
             return None
@@ -155,7 +248,7 @@ class PhoneController:
             ips = [f"{prefix}.{i}" for i in range(1, 255)]
             with concurrent.futures.ThreadPoolExecutor(max_workers=64) as ex:
                 for res in ex.map(lambda ip: self._probe_tcp(ip, self.wifi_port), ips):
-                    if res:
+                    if res and res not in candidate_ips:
                         candidate_ips.append(res)
 
         for ip in candidate_ips:
