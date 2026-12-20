@@ -452,7 +452,20 @@ class QidianBot:
 
         self.dismiss_common_popups(2)
         self.wait_if_captcha("进入我的页面")
+
+        # 弱网或无线模式下，「我」页面可能需要几秒才刷出昵称和账户数字
         nodes = self.dump_nodes()
+        for _ in range(5):
+            if any(n.label in ("我的账户", "福利中心", "章节卡", "登录/注册") for n in nodes):
+                break
+            cur_pkg = self.current_package()
+            if cur_pkg and cur_pkg != QIDIAN_PACKAGE:
+                self.phone.launch_app_for_user(
+                    self.serial, self.user_id, QIDIAN_PACKAGE, force_restart=False, u2_device=self.d
+                )
+            time.sleep(1.5)
+            self.dismiss_common_popups(1)
+            nodes = self.dump_nodes()
 
         # 提取昵称：通常在顶部区域（0.08h ~ 0.25h），优先匹配「书友」或较长的可读昵称
         top_labels = [
