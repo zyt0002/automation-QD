@@ -431,6 +431,7 @@ class QidianBot:
     # ------------------------------------------------------------------
     def launch_qidian(self) -> None:
         logger.info("[%s] 启动起点读书（user_id=%d）...", self.report.account_name, self.user_id)
+        self.phone.wake_screen(self.serial)
         self.phone.launch_app_for_user(
             self.serial, self.user_id, QIDIAN_PACKAGE, force_restart=True, u2_device=self.d
         )
@@ -440,6 +441,7 @@ class QidianBot:
         self.wait_if_captcha("启动应用")
 
     def go_to_me_tab_and_collect(self, metrics: AccountMetrics, verify_identity: bool = False) -> None:
+        self.phone.wake_screen(self.serial)
         for _ in range(4):
             nodes = self.dump_nodes()
             tab = self._find_bottom_tab(nodes, "我")
@@ -723,12 +725,22 @@ class QidianBot:
 
         start_ts = time.time()
         last_jump_ts = 0.0
-        ad_timeout = max(direct_max_wait, jump_wait + 30)
+        ad_timeout = max(direct_max_wait, jump_wait + 45)
 
         while time.time() - start_ts < ad_timeout:
             self.wait_if_captcha(f"{task_label}-广告进行中", use_ocr=True)
 
             cur_pkg = self.current_package()
+            # 防止运行途中手机自动熄屏锁屏导致界面停在 systemui
+            if cur_pkg == "com.android.systemui" or self.phone.is_screen_locked(self.serial):
+                logger.info("[%s] 检测到手机熄屏/锁屏，自动唤醒并解除无密码锁屏...", self.report.account_name)
+                self.phone.wake_screen(self.serial)
+                self.phone.launch_app_for_user(
+                    self.serial, self.user_id, QIDIAN_PACKAGE, force_restart=False, u2_device=self.d
+                )
+                time.sleep(1.5)
+                continue
+
             # 处理跳端切回时可能出现的分身选择框
             if self.phone.handle_double_app_resolver(self.d, self.user_id):
                 time.sleep(1.5)
@@ -744,6 +756,7 @@ class QidianBot:
                     self.user_id,
                 )
                 self._human_browse_wait(jump_wait)
+                self.phone.wake_screen(self.serial)
                 self.phone.launch_app_for_user(
                     self.serial, self.user_id, QIDIAN_PACKAGE, force_restart=False, u2_device=self.d
                 )
@@ -762,7 +775,19 @@ class QidianBot:
             if not any(
                 k in n.label
                 for n in nodes
-                for k in ("已获得奖励", "可获得奖励", "点击后", "去看看", "立即领取", "查看详情", "跳过", "秒")
+                for k in (
+                    "恭喜获得奖励",
+                    "已获得奖励",
+                    "可获得奖励",
+                    "点击后",
+                    "去看看",
+                    "立即领取",
+                    "查看详情",
+                    "点击了解详情",
+                    "了解更多",
+                    "跳过",
+                    "秒",
+                )
             ):
                 nodes = nodes + self.dump_ocr_nodes()
 
@@ -786,8 +811,12 @@ class QidianBot:
                     self.click_node(cancel, 1.0)
                     continue
 
-            # 情况 C：已经拿到奖励（「恭喜已获得奖励」/「已获得奖励」）-> 关闭广告并确认已退出广告页
-            if any(k in n.label for n in nodes for k in ("恭喜已获得奖励", "已获得奖励", "奖励已发放", "已完成任务")):
+            # 情况 C：已经拿到奖励（「恭喜获得奖励」/「恭喜已获得奖励」/「已获得奖励」）-> 关闭广告并确认已退出广告页
+            if any(
+                k in n.label
+                for n in nodes
+                for k in ("恭喜获得奖励", "恭喜已获得奖励", "已获得奖励", "奖励已发放", "已完成任务")
+            ):
                 logger.info("[%s] 广告已获得奖励，点击右上角关闭...", self.report.account_name)
                 self._close_ad_until_exit()
                 self.dismiss_common_popups(3)
@@ -820,6 +849,8 @@ class QidianBot:
                     "去看看",
                     "立即领取",
                     "查看详情",
+                    "点击了解详情",
+                    "了解更多",
                     "立即查看",
                     "了解详情",
                     "去逛逛",
@@ -897,19 +928,40 @@ class QidianBot:
         return False
 
     def _close_ad_until_exit(self, max_attempts: int = 3) -> None:
-        """关闭广告并验证确实退出了广告页，防止单次点击未点透。"""
+        """关闭广告并验证确实退出了广告页，防止单次点击未点透或被挽留弹窗遮挡。"""
         for attempt in range(max_attempts):
             nodes = self.dump_nodes(include_ocr_if_sparse=True)
             if self._is_in_welfare_center(nodes):
                 return
-            if attempt == 0:
+            # 若已弹出挽留模态窗，直接点「放弃奖励 / 坚持退出」干净退出
+            give_up = (
+                self._find_exact(nodes, "放弃奖励")
+                or self._find_exact(nodes, "坚持退出")
+                or self._find_exact(nodes, "残忍离开")
+            )
+            if give_up:
+                logger.info("[%s] 检测到挽留弹窗，点击「%s」退出广告...", self.report.account_name, give_up.label)
+                self.click_node(give_up, 1.5)
+            elif attempt == 0:
                 self._close_ad_page(nodes)
             else:
                 # 补点直接打右上角精确 × 相对坐标（(0.92*w, 0.112*h)）
                 logger.info("[%s] 补点右上角关闭广告（第 %d 次）...", self.report.account_name, attempt + 1)
                 self.d.click(int(self.w * 0.92), int(self.h * 0.112))
                 time.sleep(2.0)
+
             nodes_after = self.dump_nodes(include_ocr_if_sparse=True)
+            # 刚点完 × 可能立刻弹出「放弃奖励」，马上补点掉
+            give_up_after = (
+                self._find_exact(nodes_after, "放弃奖励")
+                or self._find_exact(nodes_after, "坚持退出")
+                or self._find_exact(nodes_after, "残忍离开")
+            )
+            if give_up_after:
+                logger.info("[%s] 点关闭后弹出挽留窗，点击「%s」...", self.report.account_name, give_up_after.label)
+                self.click_node(give_up_after, 1.5)
+                nodes_after = self.dump_nodes(include_ocr_if_sparse=True)
+
             if self._is_in_welfare_center(nodes_after) or self._find_exact(nodes_after, "知道了"):
                 return
             cur_act = str((self.d.app_current() or {}).get("activity") or "")

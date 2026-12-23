@@ -170,6 +170,8 @@ def cmd_run(cfg: dict[str, Any], target_user: int | None, config_path: Path) -> 
     for idx, (acc, uid) in enumerate(resolved_accounts):
         logging.info("==================================================")
         logging.info("开始处理 %s（user_id=%d）", acc["name"], uid)
+        if phone_cfg.get("wake_screen", True):
+            phone.wake_screen(serial)
         try:
             bot = QidianBot(
                 phone=phone,

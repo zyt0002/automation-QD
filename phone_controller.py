@@ -75,8 +75,13 @@ class PhoneController:
         return [d.serial for d in devices if d.serial]
 
     def _try_connect_wifi(self, ip: str, port: int) -> str | None:
+        if not self._probe_tcp(ip, port, timeout=0.8):
+            return None
         target = f"{ip}:{port}"
-        proc = self._run_adb("connect", target, timeout=8)
+        try:
+            proc = self._run_adb("connect", target, timeout=8)
+        except subprocess.TimeoutExpired:
+            return None
         out = (proc.stdout + proc.stderr).lower()
         if "connected to" in out or "already connected" in out:
             if target in self.list_devices():
@@ -386,9 +391,17 @@ class PhoneController:
             )
         raise ValueError(f"不支持的 user_id 配置: {configured_user_id}")
 
+    def is_screen_locked(self, serial: str) -> bool:
+        proc = self._run_adb("-s", serial, "shell", "dumpsys", "window")
+        out = proc.stdout or ""
+        return "mDreamingLockscreen=true" in out or "mInputRestricted=true" in out
+
     def wake_screen(self, serial: str) -> None:
         self._run_adb("-s", serial, "shell", "input", "keyevent", "KEYCODE_WAKEUP")
-        time.sleep(0.5)
+        time.sleep(0.4)
+        if self.is_screen_locked(serial):
+            self._run_adb("-s", serial, "shell", "wm", "dismiss-keyguard")
+            time.sleep(0.6)
 
     def resolve_main_activity(self, serial: str, package: str = QIDIAN_PACKAGE) -> str:
         proc = self._run_adb(
